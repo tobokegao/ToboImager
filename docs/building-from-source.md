@@ -21,6 +21,7 @@ The plugin is then in `build/ToboImager_artefacts/Release/VST3/Tobo Imager.vst3`
 - `Source/PluginEditor.*`: the panel. It is drawn pixel by pixel into an image.
 - `test/panel_shot.cpp`: builds `PanelShot.exe`, which draws the panel at the four sizes to PNG files and works the controls with a simulated mouse, without a DAW.
 - `test/stress.cpp`: builds `StressTest.exe`, which feeds the plugin unusual sample rates, invalid input values and corrupted saved states, operates the controls with random mouse movements, and checks that nothing goes wrong.
+- `test/fvn_time.cpp`: builds `FvnTime.exe`, which measures how long it takes to process a block of audio while the FVN filter keeps changing.
 - `manual/` and `tools/make_docs.py`: the source of this manual and the script that makes `README.md`, `README_ja.md`, `docs/` and the PDF files from it.
 
 ---

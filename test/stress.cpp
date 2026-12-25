@@ -22,7 +22,7 @@ static void check (bool ok, const juce::String& what)
 static void setp (ToboImagerProcessor& p, int k, double v) { p.params[k]->setValueNotifyingHost (p.params[k]->convertTo0to1 ((float) v)); }
 static double getp (ToboImagerProcessor& p, int k) { return p.params[k]->convertFrom0to1 (p.params[k]->getValue()); }
 static void defaults (ToboImagerProcessor& p) { for (int k = 0; k < kNumParams; ++k) p.params[k]->setValueNotifyingHost (p.params[k]->getDefaultValue()); }
-static void start (ToboImagerProcessor& p, double sr, int size) { p.setPlayConfigDetails (2, 2, sr, size); p.prepareToPlay (sr, size); defaults (p); }
+static void start (ToboImagerProcessor& p, double sr, int size) { p.setNonRealtime (true); p.setPlayConfigDetails (2, 2, sr, size); p.prepareToPlay (sr, size); defaults (p); }      // as a render: every change is in effect at once
 
 struct Stat { bool finite = true; double peak = 0, em = 0, es = 0; };      // em, es: energy of mid and of side
 
@@ -253,6 +253,96 @@ static void engineTests()
         check (s.finite, "empty block, one channel, four channels, bypass, the sample rate changed several times: still running");
         juce::AudioProcessor::BusesLayout mono; mono.inputBuses.add (juce::AudioChannelSet::mono()); mono.outputBuses.add (juce::AudioChannelSet::mono());
         check (! p.checkBusesLayoutSupported (mono), "a mono layout is refused");
+    }
+
+    std::cout << "\n== the host's bypass ==\n";
+    for (const double sr : { 44100.0, 48000.0, 96000.0, 192000.0 })
+        for (int typ = 0; typ < 4; ++typ)
+        {
+            // bypassed, the sound has to come out as it went in, as late as the plugin says it is, for any size of block
+            ToboImagerProcessor p; start (p, sr, 512); setp (p, pType, typ); for (int k = 0; k < 4; ++k) { setp (p, pA1 + k, 60); setp (p, pW1 + k, 150); }
+            p.prepareToPlay (sr, 512);
+            const int lat = p.getLatencySamples();
+            std::vector<float> in, out; juce::MidiBuffer m;
+            const int total = (int) (sr * 0.5), on = (int) (sr * 0.2), off = (int) (sr * 0.4);
+            int from = -1, to = -1;
+            while ((int) in.size() < total)
+            {
+                const int at = (int) in.size(), n = 1 + rng.nextInt (5000);
+                juce::AudioBuffer<float> b (2, n);
+                for (int i = 0; i < n; ++i) { const float x = 0.2f * (float) std::sin (2 * juce::MathConstants<double>::pi * 220 * (at + i) / sr); in.push_back (x); b.setSample (0, i, x); b.setSample (1, i, x); }
+                const bool byp = at >= on && at < off;
+                if (byp && from < 0) from = at;
+                if (! byp && from >= 0 && to < 0) to = at;
+                if (byp) p.processBlockBypassed (b, m); else p.processBlock (b, m);
+                for (int i = 0; i < n; ++i) out.push_back (b.getSample (0, i));
+            }
+            if (to < 0) to = (int) out.size();
+            double err = 0, step = 0, back = 0;
+            for (int i = from + (int) (0.013 * sr); i < to; ++i) err = juce::jmax (err, (double) std::abs (out[(size_t) i] - in[(size_t) (i - lat)]));
+            for (int i = from - 20; i < from + (int) (0.02 * sr); ++i) step = juce::jmax (step, (double) std::abs (out[(size_t) i] - out[(size_t) i - 1]));
+            for (int i = to - 20; i < juce::jmin ((int) out.size(), to + (int) (0.05 * sr)); ++i) back = juce::jmax (back, (double) std::abs (out[(size_t) i] - out[(size_t) i - 1]));
+            const double plain = 0.2 * 2 * juce::MathConstants<double>::pi * 220 / sr;      // the steepest step of the sine itself
+            check (err < 1e-6 && step < plain * 2 && back < plain * 2 && p.getLatencySamples() == lat,
+                   juce::String (sr, 0) + " Hz, type " + juce::String (typ) + ": bypassed = input " + juce::String (lat) + " samples late (error " + juce::String (err, 9)
+                   + "), no click going in or coming out (largest step " + juce::String (step / plain, 2) + " and " + juce::String (back / plain, 2) + " x that of the sine)");
+        }
+    {
+        // a session that opens bypassed: no processed sound at the start
+        ToboImagerProcessor p; start (p, 48000, 512); setp (p, pType, 3); setp (p, pW1, 200); p.prepareToPlay (48000, 512); juce::MidiBuffer m; double err = 0;
+        const int lat = p.getLatencySamples(); int at = 0;
+        for (int n = 0; n < 20; ++n, at += 512)
+        {
+            juce::AudioBuffer<double> b (2, 512); for (int i = 0; i < 512; ++i) { b.setSample (0, i, at + i + 1); b.setSample (1, i, -(at + i + 1)); }
+            p.processBlockBypassed (b, m);
+            for (int i = 0; i < 512; ++i) err = juce::jmax (err, std::abs (b.getSample (0, i) - juce::jmax (0, at + i + 1 - lat)), std::abs (b.getSample (1, i) + juce::jmax (0, at + i + 1 - lat)));
+        }
+        check (err == 0, "bypassed from the first block, double precision: exactly the input, late (error " + juce::String (err, 9) + ")");
+    }
+
+    std::cout << "\n== the FVN kernel is made off the audio thread ==\n";
+    for (const double sr : { 48000.0, 96000.0, 192000.0 })
+    {
+        // live: settings moved every block, then left alone; a render with the last settings has to give the same sound
+        ToboImagerProcessor a, c; start (a, sr, 64); start (c, sr, 64); a.setNonRealtime (false);
+        for (auto* p : { &a, &c }) { setp (*p, pType, 3); for (int k = 0; k < 4; ++k) setp (*p, pA1 + k, 50); p->prepareToPlay (sr, 64); }
+        const int before = a.engine.syncBuilds.load(); bool fin = true; juce::MidiBuffer m;
+        auto both = [&] (int blocks, bool compare)
+        {
+            double d = 0;
+            for (int n = 0; n < blocks; ++n)
+            {
+                juce::AudioBuffer<float> x (2, 64), y (2, 64);
+                for (int i = 0; i < 64; ++i) for (int ch = 0; ch < 2; ++ch) { const float v = rng.nextFloat() - 0.5f; x.setSample (ch, i, v); y.setSample (ch, i, v); }
+                a.processBlock (x, m); c.processBlock (y, m);
+                for (int i = 0; i < 64; ++i) for (int ch = 0; ch < 2; ++ch) { fin = fin && std::isfinite (x.getSample (ch, i)); if (compare) d = juce::jmax (d, (double) std::abs (x.getSample (ch, i) - y.getSample (ch, i))); }
+            }
+            return d;
+        };
+        const double same = both (500, true);                    // nothing moved: the kernel was there from the first sample
+        for (int n = 0; n < 1500; ++n)
+        {
+            const double s = 100 * rng.nextDouble(), w = 100 * rng.nextDouble();
+            for (auto* p : { &a, &c }) { setp (*p, pScatter, s); setp (*p, pA2, w); }
+            both (1, false);
+        }
+        const int live = a.engine.syncBuilds.load() - before;
+        juce::Thread::sleep (200);
+        both ((int) (sr * 1.0 / 64), false);
+        const double settled = both (500, true);
+        check (fin && live == 0 && same == 0 && settled < 1e-6,
+               juce::String (sr, 0) + " Hz: kernels made on the audio thread " + juce::String (live) + ", live against render " + juce::String (same, 9) + " at the start and " + juce::String (settled, 9) + " after 1500 changes");
+    }
+    {
+        // the type switched to FVN while it runs, started and stopped over and over, live and render mixed
+        ToboImagerProcessor p; bool fin = true; double peak = 0;
+        for (int n = 0; n < 300; ++n)
+        {
+            if (n % 10 == 0) { p.releaseResources(); start (p, n % 20 ? 48000 : 96000, 128); for (int k = 0; k < 4; ++k) setp (p, pA1 + k, 100); }
+            p.setNonRealtime (rng.nextInt (4) == 0); setp (p, pType, rng.nextInt (4)); setp (p, pScatter, rng.nextInt (101));
+            const Stat s = run<float> (p, rng, 1 + rng.nextInt (30), 1 + rng.nextInt (700)); fin = fin && s.finite; peak = juce::jmax (peak, s.peak);
+        }
+        check (fin && peak < 4, "type changed live, stopped and started 30 times, live and render mixed: finite, peak " + juce::String (peak, 2));
     }
 
     std::cout << "\n== saved states ==\n";
@@ -643,8 +733,9 @@ int main (int argc, char** argv)
 {
     juce::ScopedJuceInitialiser_GUI gui;
     if (argc > 1 && juce::String (argv[1]) == "diag") { diag(); return 0; }
-    engineTests();
-    panelTests();
+    const juce::String only (argc > 1 ? argv[1] : "");      // "engine" or "panel": that half alone, so that the two can run side by side
+    if (only != "panel") engineTests();
+    if (only != "engine") panelTests();
     std::cout << "\n" << (failed == 0 ? "ALL " + std::to_string (checks) + " CHECKS PASSED" : std::to_string (failed) + " OF " + std::to_string (checks) + " CHECKS FAILED") << "\n";
     return failed == 0 ? 0 : 1;
 }

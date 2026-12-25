@@ -1,4 +1,4 @@
-# Tobo Imager — stereo imager with one to four bands and a mono-compatible stereoizer
+# Tobo Imager
 
 Tobo Imager is a free VST3 effect for Windows. It splits the sound into up to four frequency bands and sets the stereo width of each band. It can also make a mono sound wide (stereoize), and the mono sum of the result keeps the same spectrum as the mono sum of the input.
 

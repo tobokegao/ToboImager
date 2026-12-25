@@ -10,7 +10,7 @@ public:
     ~ToboImagerProcessor() override;
 
     void prepareToPlay (double sampleRate, int samplesPerBlock) override;
-    void releaseResources() override {}
+    void releaseResources() override { engine.stopWorker(); }
     bool isBusesLayoutSupported (const BusesLayout& layouts) const override;
     void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
     void processBlock (juce::AudioBuffer<double>&, juce::MidiBuffer&) override;
@@ -50,12 +50,18 @@ public:
     void setOpt (const char* name, int v);
 
 private:
-    template <typename Float> void run (juce::AudioBuffer<Float>&);
+    template <typename Float> void run (juce::AudioBuffer<Float>&, bool bypass);
+    void applyParams (bool beforeStart = false);
     void handleAsyncUpdate() override;
     static juce::AudioProcessorValueTreeState::ParameterLayout layout();
 
     double last[tobo::kNumParams];
     bool first = true;
+    // the host's bypass: the input, as late as the plugin says it is, crossfaded with the processed sound over 12 ms
+    std::vector<double> dryL, dryR;
+    int dryPos = 0;
+    double wet = 1.0, wetStep = 0.0;
+    bool snapWet = true;                       // the first block after prepareToPlay starts without a fade
     std::atomic<int> wantLatency { 0 };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ToboImagerProcessor)

@@ -26,8 +26,12 @@
 #pragma once
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 namespace tobo
@@ -176,9 +180,90 @@ struct TrimBand        // slow trim from the measured output
     double em = 0, es = 0, fb = 1;
 };
 
+// Hands the newest value of something from one thread to another without a lock: of three slots one belongs to the
+// writer, one to the reader, and the one in the middle changes hands.
+template <typename T>
+struct Latest
+{
+    T slot[3];
+    T& toWrite() { return slot[w]; }
+    void publish() { w = mid.exchange (w | 4, std::memory_order_acq_rel) & 3; }
+    bool take()          // true: something new, now in read()
+    {
+        if (! (mid.load (std::memory_order_relaxed) & 4)) return false;
+        r = mid.exchange (r, std::memory_order_acq_rel) & 3; return true;
+    }
+    T& read() { return slot[r]; }
+    void reset() { mid = 1; w = 0; r = 2; }
+private:
+    std::atomic<int> mid { 1 };
+    int w = 0, r = 2;
+};
+
+// works out the FVN side kernel (type 3); has its own memory, so that it can run on any one thread
+struct FvnBuilder
+{
+    struct Req { double scat = 0, f[3] = {}, aa[4] = {}; int bands = 4; unsigned seq = 0; };
+
+    void prepare (double sampleRate, int fl)
+    {
+        srate = sampleRate; FL = fl; FN = fl * 2; FCEN = fl / 2;
+        fph.assign ((size_t) FCEN + 1, 0.0); ftmp.assign ((size_t) FL * 2, 0.0);
+    }
+    double prng()   // Park-Miller, exact in doubles
+    {
+        double x = rseed * 16807; rseed = x - std::floor (x / 2147483647.0) * 2147483647.0; return rseed / 2147483647.0;
+    }
+    static double bump (double u)
+    {
+        return 0.2624710164 + 0.4265335164 * std::cos (u) + 0.2250165621 * std::cos (2 * u) + 0.0726831633 * std::cos (3 * u) + 0.0125124215 * std::cos (4 * u) + 0.0007833203 * std::cos (5 * u);
+    }
+    // FVN side kernel (type 3): phase(f) = t(f) * (90 deg + sum of +/- phimax six-term cosine bumps);
+    // magnitude(f) = sum over the bands of amount * |band filter|
+    void build (const Req& q, std::vector<double>& kern)
+    {
+        const double* const aa = q.aa; const double scat = q.scat;
+        tk.set (q.bands, q.f[0], q.f[1], q.f[2], srate);
+        rseed = 20261115; const double pm = scat * kPi / 4;
+        const double df = srate / FL, Fd = 1 / (5 * 0.008), B = 10 * Fd;
+        std::fill (fph.begin(), fph.end(), 0.0);
+        const int nb = (int) std::ceil (srate * 0.5 / Fd);
+        for (int m = 0; m < nb; ++m)
+        {
+            const double r1 = prng(); const double fc = (m + r1) * Fd; const double sg = prng() < 0.5 ? pm : -pm;
+            int k0 = std::max (0, (int) std::ceil ((fc - B) / df)), k1 = std::min (FCEN, (int) std::floor ((fc + B) / df));
+            for (int k = k0; k <= k1; ++k) fph[(size_t) k] += sg * bump (kPi * (k * df - fc) / B);
+            k1 = std::min (FCEN, (int) std::floor ((B - fc) / df));       // the mirror image of the bump around 0 Hz
+            for (int k = 0; k <= k1; ++k) fph[(size_t) k] -= sg * bump (kPi * (k * df + fc) / B);
+        }
+        for (int k = 0; k <= FCEN; ++k)
+        {
+            const double up = std::min (1.0, k * df / 150), dn = std::min (1.0, std::max (0.0, (srate * 0.5 - k * df) / 2000));
+            const double t = (0.5 - 0.5 * std::cos (kPi * up)) * (0.5 - 0.5 * std::cos (kPi * dn));
+            const double om = 2 * kPi * k / FL;
+            const double ww = aa[0] * tk.bandMag (0, om) + aa[1] * tk.bandMag (1, om) + aa[2] * tk.bandMag (2, om) + aa[3] * tk.bandMag (3, om);
+            const double d = (fph[(size_t) k] + kPi * 0.5) * t, c = ww * std::cos (d), s = ww * std::sin (d);
+            ftmp[(size_t) (2 * k)] = c; ftmp[(size_t) (2 * k + 1)] = s;
+            if (k > 0 && k < FCEN) { ftmp[(size_t) (2 * (FL - k))] = c; ftmp[(size_t) (2 * (FL - k) + 1)] = -s; }
+        }
+        fft (ftmp.data(), FL, true);
+        std::fill (kern.begin(), kern.end(), 0.0);
+        for (int k = 0; k < FL; ++k) kern[(size_t) (2 * ((k + FCEN) % FL))] = ftmp[(size_t) (2 * k)] / FL;      // centre of the response at FCEN
+        fft (kern.data(), FN, false);
+    }
+
+private:
+    double srate = 48000, rseed = 1;
+    int FL = 2048, FN = 4096, FCEN = 1024;
+    std::vector<double> fph, ftmp;
+    Tree tk;
+};
+
 class Engine
 {
 public:
+    ~Engine() { stopWorker(); }
+
     static constexpr int BUF = 16384, NV = 30, SCN = 1024, SPN = 4096;
 
     // what the panel reads (written by the audio thread; a torn read only moves a dot for one frame)
@@ -194,12 +279,15 @@ public:
 
     void prepare (double sampleRate)
     {
+        stopWorker();
         srate = sampleRate;
         FL = srate <= 50000 ? 2048 : srate <= 100000 ? 4096 : 8192;
         FN = FL * 2; FHOP = FL / 4; FCEN = FL / 2;
         for (auto* v : { &d1, &d2, &d3, &d4, &vb, &raw, &rmid, &rsid, &dm, &ds }) v->assign (BUF, 0.0);
-        kern.assign ((size_t) FN * 2, 0.0); fb.assign ((size_t) FN * 2, 0.0); ola.assign ((size_t) FN, 0.0); inb.assign ((size_t) FHOP, 0.0);
-        fph.assign ((size_t) FCEN + 1, 0.0); ftmp.assign ((size_t) FL * 2, 0.0);
+        syncKern.assign ((size_t) FN * 2, 0.0); fb.assign ((size_t) FN * 2, 0.0); ola.assign ((size_t) FN, 0.0); inb.assign ((size_t) FHOP, 0.0);
+        for (auto& k : res.slot) { k.k.assign ((size_t) FN * 2, 0.0); k.seq = 0; }
+        res.reset(); req.reset(); syncBuilder.prepare (srate, FL); workBuilder.prepare (srate, FL);
+        kern = nullptr; seq = kernSeq = 0;
         pos = 0; ip = 0; snap = true; gliding = false; gctr = 0;
         glk = 1 - std::exp (-16 / (0.012 * srate));        // 12 ms to cover 63 % of the way
         KLA = (int) std::floor (0.001 * srate);
@@ -217,6 +305,25 @@ public:
         scw = 0;
         m_imm = m_iss = m_omm = m_oss = m_sll = m_srr = m_slr = 0;
     }
+
+    // The FVN kernel takes 1 to 4 ms to work out, longer than a short block lasts, so while the sound runs it is made on
+    // a thread of its own and taken over when it is ready. A render (offline) waits for it instead, so that two renders
+    // are the same; so does everything before startWorker().
+    std::atomic<bool> offline { false };
+    std::atomic<int> syncBuilds { 0 };       // how many were made on the calling thread (for the test)
+    void startWorker()
+    {
+        stopWorker(); quit = false;
+        try { worker = std::thread ([this] { work(); }); } catch (...) {}       // no thread to be had: made in place
+    }
+    void stopWorker()
+    {
+        if (! worker.joinable()) return;
+        { std::lock_guard<std::mutex> l (mtx); quit = true; }
+        wake.notify_one(); worker.join();
+    }
+    // before the sound starts: has the kernel ready, and the first settings of the sound are still taken at once
+    void prewarm (const double* p) { update (p); snap = true; }
 
     // p = the parameter values: the first 29 in the units of the JSFX sliders, then the number of bands (0..3 = 1..4)
     void update (const double* p)
@@ -243,7 +350,6 @@ public:
         for (int k = 0; k < 3; ++k) ftgt[k] = fq[k];
         if (jump) { for (int k = 0; k < 3; ++k) fcur[k] = ftgt[k]; setTrees(); snap = false; gliding = false; }
         else gliding = fcur[0] != ftgt[0] || fcur[1] != ftgt[1] || fcur[2] != ftgt[2];
-        tk.set (bands, f1, f2, f3, srate);        // the split as it will be, for the FVN kernel
         double a[4];
         bool on[4];
         for (int k = 0; k < 4; ++k)
@@ -283,7 +389,15 @@ public:
         if (typ == 3)
         {
             const double ksig = p[pScatter] + 3 * f1 + 7 * f2 + 11 * f3 + 1301 * aa[0] + 1709 * aa[1] + 2203 * aa[2] + 2707 * aa[3] + 0.37 * bands;
-            if (kscat != ksig) { fvnMake (p[pScatter] / 100); kscat = ksig; }
+            if (kscat != ksig)
+            {
+                FvnBuilder::Req q; q.scat = p[pScatter] / 100; q.bands = bands; q.seq = ++seq;
+                for (int k = 0; k < 3; ++k) q.f[k] = fq[k];       // the split as it will be
+                for (int k = 0; k < 4; ++k) q.aa[k] = aa[k];
+                if (offline.load() || ! worker.joinable()) { syncBuilder.build (q, syncKern); kern = syncKern.data(); kernSeq = seq; ++syncBuilds; }
+                else { req.toWrite() = q; req.publish(); wake.notify_one(); }
+                kscat = ksig;
+            }
             if (ltyp != 3) { std::fill (ola.begin(), ola.end(), 0.0); std::fill (inb.begin(), inb.end(), 0.0); ip = 0; }
             latency = FHOP - 1 + FCEN + KLA;
         }
@@ -413,49 +527,13 @@ private:
         b.fb = std::min (1 / std::max (gff, 0.05), std::max (0.05, b.fb * (1 + sf_fb * (0.9 * b.em - b.es) / (b.em + b.es + 1e-24))));
     }
 
-    double prng()   // Park-Miller, exact in doubles
-    {
-        double x = rseed * 16807; rseed = x - std::floor (x / 2147483647.0) * 2147483647.0; return rseed / 2147483647.0;
-    }
-    static double bump (double u)
-    {
-        return 0.2624710164 + 0.4265335164 * std::cos (u) + 0.2250165621 * std::cos (2 * u) + 0.0726831633 * std::cos (3 * u) + 0.0125124215 * std::cos (4 * u) + 0.0007833203 * std::cos (5 * u);
-    }
-    // FVN side kernel (type 3): phase(f) = t(f) * (90 deg + sum of +/- phimax six-term cosine bumps);
-    // magnitude(f) = sum over the bands of amount * |band filter|
-    void fvnMake (double scat)
-    {
-        rseed = 20261115; const double pm = scat * kPi / 4;
-        const double df = srate / FL, Fd = 1 / (5 * 0.008), B = 10 * Fd;
-        std::fill (fph.begin(), fph.end(), 0.0);
-        const int nb = (int) std::ceil (srate * 0.5 / Fd);
-        for (int m = 0; m < nb; ++m)
-        {
-            const double r1 = prng(); const double fc = (m + r1) * Fd; const double sg = prng() < 0.5 ? pm : -pm;
-            int k0 = std::max (0, (int) std::ceil ((fc - B) / df)), k1 = std::min (FCEN, (int) std::floor ((fc + B) / df));
-            for (int k = k0; k <= k1; ++k) fph[(size_t) k] += sg * bump (kPi * (k * df - fc) / B);
-            k1 = std::min (FCEN, (int) std::floor ((B - fc) / df));       // the mirror image of the bump around 0 Hz
-            for (int k = 0; k <= k1; ++k) fph[(size_t) k] -= sg * bump (kPi * (k * df + fc) / B);
-        }
-        for (int k = 0; k <= FCEN; ++k)
-        {
-            const double up = std::min (1.0, k * df / 150), dn = std::min (1.0, std::max (0.0, (srate * 0.5 - k * df) / 2000));
-            const double t = (0.5 - 0.5 * std::cos (kPi * up)) * (0.5 - 0.5 * std::cos (kPi * dn));
-            const double om = 2 * kPi * k / FL;
-            const double ww = aa[0] * tk.bandMag (0, om) + aa[1] * tk.bandMag (1, om) + aa[2] * tk.bandMag (2, om) + aa[3] * tk.bandMag (3, om);
-            const double d = (fph[(size_t) k] + kPi * 0.5) * t, c = ww * std::cos (d), s = ww * std::sin (d);
-            ftmp[(size_t) (2 * k)] = c; ftmp[(size_t) (2 * k + 1)] = s;
-            if (k > 0 && k < FCEN) { ftmp[(size_t) (2 * (FL - k))] = c; ftmp[(size_t) (2 * (FL - k) + 1)] = -s; }
-        }
-        fft (ftmp.data(), FL, true);
-        std::fill (kern.begin(), kern.end(), 0.0);
-        for (int k = 0; k < FL; ++k) kern[(size_t) (2 * ((k + FCEN) % FL))] = ftmp[(size_t) (2 * k)] / FL;      // centre of the response at FCEN
-        fft (kern.data(), FN, false);
-    }
     void fvnBlock()
     {
         std::memmove (ola.data(), ola.data() + FHOP, sizeof (double) * (size_t) (FN - FHOP));
         std::fill (ola.begin() + (FN - FHOP), ola.end(), 0.0);
+        // a new kernel, if one is ready (one asked for before the kernel in use is out of date)
+        if (res.take() && res.read().seq > kernSeq) { kern = res.read().k.data(); kernSeq = res.read().seq; }
+        if (kern == nullptr) return;                   // just switched to this type: the first one is a few ms away
         std::fill (fb.begin(), fb.end(), 0.0);
         for (int k = 0; k < FHOP; ++k) fb[(size_t) (2 * k)] = inb[(size_t) k];
         fft (fb.data(), FN, false);
@@ -470,8 +548,36 @@ private:
     }
 
     int FL = 2048, FN = 4096, FHOP = 512, FCEN = 1024, KLA = 48, nbands = 4;
-    std::vector<double> d1, d2, d3, d4, vb, raw, rmid, rsid, dm, ds, kern, fb, ola, inb, fph, ftmp;
-    Tree ts, tm, tom, tos, tk;
+    std::vector<double> d1, d2, d3, d4, vb, raw, rmid, rsid, dm, ds, fb, ola, inb;
+    Tree ts, tm, tom, tos;
+
+    // the FVN kernel: asked for through req, handed back through res
+    struct Kernel { std::vector<double> k; unsigned seq = 0; };
+    Latest<FvnBuilder::Req> req;
+    Latest<Kernel> res;
+    FvnBuilder syncBuilder, workBuilder;
+    std::vector<double> syncKern;
+    const double* kern = nullptr;              // in use: syncKern or the slot of res that belongs to the audio thread
+    unsigned seq = 0, kernSeq = 0;
+    std::thread worker; std::mutex mtx; std::condition_variable wake; bool quit = false;
+    void work()
+    {
+        for (;;)
+        {
+            {
+                // the audio thread does not take the lock, so a call can fall between the look and the wait: looks again after 50 ms
+                std::unique_lock<std::mutex> l (mtx);
+                if (! quit) wake.wait_for (l, std::chrono::milliseconds (idle ? 50 : 0));
+                if (quit) return;
+            }
+            idle = ! req.take();
+            if (idle) continue;
+            auto& out = res.toWrite();
+            workBuilder.build (req.read(), out.k); out.seq = req.read().seq;
+            res.publish();
+        }
+    }
+    bool idle = true;                          // of the worker
     double fcur[3] = { 120, 1000, 5000 }, ftgt[3] = { 120, 1000, 5000 }, glk = 0;
     bool snap = true, gliding = false; int gctr = 0;
 
@@ -497,7 +603,7 @@ private:
     double w[4] = {}, q[4] = { 1, 1, 1, 1 }, aa[4] = {}, qs[4] = {}, wb[4] = { 1, 1, 1, 1 }, pp[4] = { 1, 1, 1, 1 };
     bool sf[4] = {}, sfany = false;
     int n[4] = { 1, 1, 1, 1 }, vn[NV] = {}, typ = 1, mon = 0, ltyp = -1, pos = 0, ip = 0, scw = 0, m_sgw = 0;
-    double vga[NV] = {}, guard = 0, hev = 1, he1 = 0, he2 = 0, kscat = -1, rseed = 1;
+    double vga[NV] = {}, guard = 0, hev = 1, he1 = 0, he2 = 0, kscat = -1;
     double gr_rel = 0, gr_c = 0, gc_a = 0, gc_r = 0, mt_c = 0, sf_c = 0, sf_g = 0, sf_fb = 0, ef = 0, esl = 0, gs = 1;
     double m_imm = 0, m_iss = 0, m_omm = 0, m_oss = 0, m_sll = 0, m_srr = 0, m_slr = 0;
 

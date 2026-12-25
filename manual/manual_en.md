@@ -1,4 +1,4 @@
-# Tobo Imager — stereo imager with one to four bands and a mono-compatible stereoizer
+# Tobo Imager
 
 Tobo Imager is a free VST3 effect for Windows. It splits the sound into up to four frequency bands and sets the stereo width of each band. It can also make a mono sound wide (stereoize), and the mono sum of the result keeps the same spectrum as the mono sum of the input.
 
@@ -30,7 +30,7 @@ Tobo Imager is a free VST3 effect for Windows. It splits the sound into up to fo
 
 To update, close the DAW and replace the folder with the new one. To uninstall, delete the folder. The plugin writes nothing else to the PC: its settings are saved in the project of the DAW.
 
-The plugin needs no installer and no extra runtime. It is not code-signed.
+The plugin needs no installer and no extra runtime. It is not code-signed. The plugin does not connect to the internet, and it does not read or write files of its own. (JUCE, the framework it is built with, links the networking libraries of Windows, but the plugin does not use them.)
 
 ## Quick start
 
@@ -51,15 +51,15 @@ The plugin needs no installer and no extra runtime. It is not code-signed.
 | 2 | Spectrum display | The spectrum of the output: the mid as a line, the side as a grey fill. Behind it, each band is a coloured block as high as its WIDTH (full height = 200 %), with a line across it at its STEREOIZE amount (full height = 100 %). A band that is switched off, muted or not soloed is shown pale. |
 | 3 | Crossover handles | The frequencies where the bands meet: one fewer than the number of bands. Drag a handle (showing its frequency) sideways. The handles stay at least half an octave apart from each other and from the two ends of the range (20 Hz and 20 kHz), so a crossover can be set from 29 Hz to 14.1 kHz. A handle that is dragged against its neighbor pushes the neighbor along. |
 | 4 | MID / SIDE legend | Shows how the two curves of the spectrum are drawn. |
-| 5 | Band header | The name of the band. With four bands: LOW, LO MID, HI MID, HIGH. With three: LOW, MID, HIGH. With two: LOW, HIGH. With one: FULL. Click the header to switch the band off or on. A band that is off passes audio through unchanged (WIDTH 100 %, no STEREOIZE). |
+| 5 | Band header | The name of the band. With four bands: LOW, LO MID, HI MID, HIGH. With three: LOW, MID, HIGH. With two: LOW, HIGH. With one: FULL. Click the header to switch the band off or on. The header has a power symbol on the left; when the band is off, the header turns white and the symbol turns pale. A band that is off passes audio through unchanged (WIDTH 100 %, no STEREOIZE). |
 | 6 | WIDTH | The side level of the band, 0–200 %. The knob has the colour of the band. |
 | 7 | SAFE | Holds the side of this band at or below its mid (see “SAFE” below). |
 | 8 | STEREOIZE | How much side is made out of the mid of this band, 0–100 %. |
 | 9 | M / S | Mute and solo of the band. Only one band can be soloed at a time. A soloed band is heard even if it is muted. |
-| 10 | MONITOR | STEREO = the normal output. MID = only the mid (what a mono sum gives). SIDE = only the side. DELTA = only what the settings add or take away: the output minus what would come out with every band at WIDTH 100 %, no STEREOIZE and nothing muted. With nothing changed, DELTA is silent. Click MID, SIDE or DELTA again to go back to STEREO. |
+| 10 | MONITOR | STEREO = the normal output. MID = only the mid (what a mono sum gives). SIDE = only the side. DELTA = only what the settings add or take away: the output minus what would come out with every band at WIDTH 100 %, no STEREOIZE and nothing muted. With nothing changed, DELTA is silent. Click MID, SIDE or DELTA again to go back to STEREO. The symbols to the left of the names: two overlapping rings (left and right) for STEREO, one ring for MID, the outer halves of the two rings for SIDE, and those halves with a plus and a minus between them for DELTA. |
 | 11 | STEREOIZE TYPE | DELAY, VEL A, VEL B or FVN (see “The stereoize types” below). |
 | 12 | DELAY / SCATTER / GUARD | DELAY: the delay time of the DELAY type, 2–30 ms. SCATTER: the size of the random part of the FVN type. GUARD: the transient guard, for every type. A knob the chosen type does not use is pale and cannot be turned. |
-| 13 | Meter buttons | The kind of stereo meter: GONIO, POLAR or LEVEL. |
+| 13 | Meter buttons | The kind of stereo meter: GONIO, POLAR or LEVEL. The symbols to the left of the names: a diamond for GONIO and a half disc for POLAR (the shapes of those meters), and three bars for LEVEL. |
 | 14 | Stereo meter | See “The stereo meters” below. |
 | 15 | CORR and correlation bar | The correlation of left and right: +1 = mono, 0 = side and mid equally loud, below 0 = more side than mid. The bar shows the same value from the middle (0) to the right (+1) or left (−1). |
 | 16 | LATENCY | The delay the plugin reports to the DAW. 0 ms except with the FVN type. |
@@ -70,6 +70,8 @@ The plugin needs no installer and no extra runtime. It is not code-signed.
 - **Knob**: drag up or down. Hold `Shift` for fine control. Double-click (or `Ctrl`+click) resets it to the default value.
 - **Crossover handle**: drag the line or its frequency label left or right. A handle that reaches its neighbor pushes the neighbor along. When the handle is dragged back, the neighbor stays where it was pushed to.
 - **Right-click anywhere**: the size menu (1x, 1.25x, 1.5x, 2x) and the version number. The size is saved in the project.
+
+When the DAW bypasses the plugin, the sound switches with a short crossfade and keeps its timing, even with the FVN type.
 
 When the plugin is bypassed, or the DAW has stopped processing it, the whole panel is shown pale and the meters are empty. The controls still work.
 
@@ -146,7 +148,7 @@ The plugin reports the latency to the DAW, and the DAW compensates for it. Chang
 - A crossover is kept below 0.45 times the sample rate. At 44.1 kHz and above, it can be set up to at least 19.8 kHz.
 - The sound was checked by measurement: the output was compared with the JSFX version the plugin was ported from, and the difference was below −190 dB across 15 settings.
 - There are no presets in the plugin. Use the preset function of the DAW.
-- With the FVN type, the filter is rebuilt on the audio thread when a setting changes (see above).
+- With the FVN type, a changed setting takes effect a few milliseconds late during playback, because the filter is rebuilt in the background. A render waits for the filter.
 - The labels use the font Meiryo UI, which is part of Windows.
 
 If something does not work, please open an [issue](https://github.com/tobokegao/ToboImager/issues) with the name and version of your DAW.
@@ -181,6 +183,7 @@ The plugin is then in `build/ToboImager_artefacts/Release/VST3/Tobo Imager.vst3`
 - `Source/PluginEditor.*`: the panel. It is drawn pixel by pixel into an image.
 - `test/panel_shot.cpp`: builds `PanelShot.exe`, which draws the panel at the four sizes to PNG files and works the controls with a simulated mouse, without a DAW.
 - `test/stress.cpp`: builds `StressTest.exe`, which feeds the plugin unusual sample rates, invalid input values and corrupted saved states, operates the controls with random mouse movements, and checks that nothing goes wrong.
+- `test/fvn_time.cpp`: builds `FvnTime.exe`, which measures how long it takes to process a block of audio while the FVN filter keeps changing.
 - `manual/` and `tools/make_docs.py`: the source of this manual and the script that makes `README.md`, `README_ja.md`, `docs/` and the PDF files from it.
 
 ## License and credits
@@ -191,7 +194,13 @@ It is built with the JUCE framework (AGPLv3) and the VST 3 SDK (MIT License). VS
 
 ## Version history
 
-### 0.1.3 ({DATE})
+### 0.1.4 ({DATE})
+
+- Fixed the timing of the bypassed sound with the FVN type. In DAWs that keep running a bypassed plugin, the sound came out too early by the reported latency (33 ms at 48 kHz).
+- Bypassing from the DAW now uses a crossfade of 12 ms, so it does not click.
+- With the FVN type, the filter is now rebuilt in the background during playback. Before, turning a knob could make the sound drop out at high sample rates with small buffers.
+
+### 0.1.3 (2026-11-17)
 
 - Set the meter buttons back to the width they had before 0.1.2. With the wider buttons, the space to their left and right no longer matched the space above them.
 

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(ToboImager VERSION 0.1.3)
+project(ToboImager VERSION 0.1.4)
 
 # the C runtime is linked in, so the plugin loads on a PC without the Visual C++ redistributable
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
@@ -59,3 +59,7 @@ target_sources(StressTest PRIVATE
 target_compile_features(StressTest PRIVATE cxx_std_17)
 target_compile_definitions(StressTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
 target_link_libraries(StressTest PRIVATE juce::juce_audio_utils PUBLIC juce::juce_recommended_config_flags)
+
+# how long a block takes while the FVN kernel changes (test/fvn_time.cpp; the engine alone, no JUCE)
+add_executable(FvnTime test/fvn_time.cpp)
+target_compile_features(FvnTime PRIVATE cxx_std_17)

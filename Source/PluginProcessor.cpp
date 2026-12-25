@@ -65,15 +65,17 @@ void ToboImagerProcessor::prepareToPlay (double sampleRate, int)
 {
     engine.prepare (sampleRate);
     first = true;
+    dryL.assign ((size_t) engine.fvnLatency() + 4096, 0.0); dryR.assign (dryL.size(), 0.0);
+    dryPos = 0; snapWet = true; wetStep = 1.0 / (0.012 * sampleRate);
+    // the FVN kernel is made here, before the sound starts; changes after that are made on the engine's own thread
+    applyParams (true); first = true;
+    engine.startWorker();
     // the latency is known from the parameters before the first block
     setLatencySamples ((int) std::floor (raw[pType]->load() + 0.5f) == 3 ? engine.fvnLatency() : 0);
 }
 
-template <typename Float>
-void ToboImagerProcessor::run (juce::AudioBuffer<Float>& buffer)
+void ToboImagerProcessor::applyParams (bool beforeStart)
 {
-    juce::ScopedNoDenormals noDenormals;
-    if (buffer.getNumChannels() < 2) return;
     double v[kNumParams]; bool changed = first;
     for (int k = 0; k < kNumParams; ++k)
     {
@@ -87,17 +89,54 @@ void ToboImagerProcessor::run (juce::AudioBuffer<Float>& buffer)
     {
         for (int k = 0; k < kNumParams; ++k) last[k] = v[k];
         first = false;
-        engine.update (v);
+        if (beforeStart) engine.prewarm (v); else engine.update (v);
         if (engine.latency != wantLatency.load()) { wantLatency = engine.latency; triggerAsyncUpdate(); }
     }
-    engine.process (buffer.getWritePointer (0), buffer.getWritePointer (1), buffer.getNumSamples());
+}
+
+template <typename Float>
+void ToboImagerProcessor::run (juce::AudioBuffer<Float>& buffer, bool bypass)
+{
+    juce::ScopedNoDenormals noDenormals;
+    if (buffer.getNumChannels() < 2 || dryL.empty()) return;
+    engine.offline = isNonRealtime();
+    applyParams();          // bypassed too: the latency reported goes with the type
+    const int num = buffer.getNumSamples(), size = (int) dryL.size(), lat = engine.latency;
+    Float* const L = buffer.getWritePointer (0);
+    Float* const R = buffer.getWritePointer (1);
+    if (snapWet && num > 0) { wet = bypass ? 0.0 : 1.0; snapWet = false; }
+    const bool mixing = bypass || wet < 1.0;
+
+    // the input goes into the delay line in pieces no longer than the line is, so that a piece never overtakes itself
+    for (int at = 0; at < num;)
+    {
+        const int n = juce::jmin (num - at, size - lat);
+        for (int i = 0; i < n; ++i)
+        {
+            const double l = (double) L[at + i], r = (double) R[at + i];
+            const auto k = (size_t) ((dryPos + i) % size);
+            dryL[k] = std::abs (l) < 1e6 ? l : 0.0; dryR[k] = std::abs (r) < 1e6 ? r : 0.0;      // as the engine does
+        }
+        engine.process (L + at, R + at, n);      // bypassed too: started again from an old state it would click
+        if (mixing)
+            for (int i = 0; i < n; ++i)
+            {
+                wet = bypass ? juce::jmax (0.0, wet - wetStep) : juce::jmin (1.0, wet + wetStep);
+                const double g = wet * wet * (3.0 - 2.0 * wet);
+                const auto k = (size_t) ((dryPos + i - lat + size) % size);
+                L[at + i] = (Float) (dryL[k] + g * ((double) L[at + i] - dryL[k]));
+                R[at + i] = (Float) (dryR[k] + g * ((double) R[at + i] - dryR[k]));
+            }
+        dryPos = (dryPos + n) % size;
+        at += n;
+    }
     for (int c = 2; c < buffer.getNumChannels(); ++c) buffer.clear (c, 0, buffer.getNumSamples());
 }
 
-void ToboImagerProcessor::processBlock (juce::AudioBuffer<float>& b, juce::MidiBuffer&) { bypassed = false; run (b); }
-void ToboImagerProcessor::processBlock (juce::AudioBuffer<double>& b, juce::MidiBuffer&) { bypassed = false; run (b); }
-void ToboImagerProcessor::processBlockBypassed (juce::AudioBuffer<float>& b, juce::MidiBuffer& m) { bypassed = true; AudioProcessor::processBlockBypassed (b, m); }
-void ToboImagerProcessor::processBlockBypassed (juce::AudioBuffer<double>& b, juce::MidiBuffer& m) { bypassed = true; AudioProcessor::processBlockBypassed (b, m); }
+void ToboImagerProcessor::processBlock (juce::AudioBuffer<float>& b, juce::MidiBuffer&) { bypassed = false; run (b, false); }
+void ToboImagerProcessor::processBlock (juce::AudioBuffer<double>& b, juce::MidiBuffer&) { bypassed = false; run (b, false); }
+void ToboImagerProcessor::processBlockBypassed (juce::AudioBuffer<float>& b, juce::MidiBuffer&) { bypassed = true; run (b, true); }
+void ToboImagerProcessor::processBlockBypassed (juce::AudioBuffer<double>& b, juce::MidiBuffer&) { bypassed = true; run (b, true); }
 
 void ToboImagerProcessor::handleAsyncUpdate()
 {

@@ -6,7 +6,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 VST = ROOT / 'build' / 'ToboImager_artefacts' / 'Release' / 'VST3' / 'Tobo Imager.vst3'
-README = r'''Tobo Imager {ver} - stereo imager with one to four bands and a mono-compatible stereoizer (VST3, 64-bit Windows)
+README = r'''Tobo Imager {ver} (VST3, 64-bit Windows)
 https://github.com/tobokegao/ToboImager
 
 Install: copy the folder "Tobo Imager.vst3" (the whole folder) to
